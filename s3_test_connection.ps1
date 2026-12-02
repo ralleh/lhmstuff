@@ -15,9 +15,15 @@ try {
     $secureSecret = Get-Content (Join-Path $PSScriptRoot $config.secretFile) | ConvertTo-SecureString
     $secretAccessKey = [Net.NetworkCredential]::new("", $secureSecret).Password
 
-    $canonicalUri = "/" + $config.bucket + "/"
-    $canonicalQuery = "list-type=2&max-keys=1"
-    $uri = [Uri]($config.endpoint.TrimEnd("/") + $canonicalUri + "?" + $canonicalQuery)
+    if ($config.bucket) {
+        $canonicalUri = "/" + $config.bucket + "/"
+        $canonicalQuery = "list-type=2&max-keys=1"
+        $uri = [Uri]($config.endpoint.TrimEnd("/") + $canonicalUri + "?" + $canonicalQuery)
+    } else {
+        $canonicalUri = "/"
+        $canonicalQuery = ""
+        $uri = [Uri]($config.endpoint.TrimEnd("/") + $canonicalUri)
+    }
 
     $amzDate = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'")
     $dateStamp = $amzDate.Substring(0, 8)
@@ -27,17 +33,15 @@ try {
     [byte[]]$payloadHashBytes = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes(""))
     $payloadHash = [BitConverter]::ToString($payloadHashBytes).Replace("-", "").ToLower()
 
-    $canonicalRequest = @(
-        "GET",
-        $canonicalUri,
-        $canonicalQuery,
-        "host:" + $uri.Authority,
-        "x-amz-content-sha256:" + $payloadHash,
-        "x-amz-date:" + $amzDate,
-        "",
-        "host;x-amz-content-sha256;x-amz-date",
+    $canonicalRequest = "GET`n" +
+        $canonicalUri + "`n" +
+        $canonicalQuery + "`n" +
+        "host:" + $uri.Authority + "`n" +
+        "x-amz-content-sha256:" + $payloadHash + "`n" +
+        "x-amz-date:" + $amzDate + "`n" +
+        "`n" +
+        "host;x-amz-content-sha256;x-amz-date`n" +
         $payloadHash
-    ) -join "`n"
 
     [byte[]]$canonicalHashBytes = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonicalRequest))
     $canonicalHash = [BitConverter]::ToString($canonicalHashBytes).Replace("-", "").ToLower()
@@ -59,13 +63,18 @@ try {
 
     $client = [System.Net.Http.HttpClient]::new()
     $response = $client.SendAsync($request).GetAwaiter().GetResult()
+    $responseBody = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
 
-    if ($response.IsSuccessStatusCode) {
-        Write-Output ("Connection OK, bucket " + $config.bucket + " reachable")
-    } else {
-        $responseBody = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    if (-not $response.IsSuccessStatusCode) {
         Write-Output ("ERROR " + [int]$response.StatusCode + " " + $responseBody)
         exit 1
+    }
+
+    if ($config.bucket) {
+        Write-Output ("Connection OK, bucket " + $config.bucket + " reachable")
+    } else {
+        $bucketNames = ([xml]$responseBody).ListAllMyBucketsResult.Buckets.Bucket.Name
+        Write-Output ("Connection OK, buckets: " + ($bucketNames -join ", "))
     }
 } catch {
     Write-Output ("ERROR " + $_.Exception.GetBaseException().Message)
