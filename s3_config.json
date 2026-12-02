@@ -1,0 +1,7 @@
+{
+    "endpoint": "https://HOSTNAME:PORT",
+    "region": "us-east-1",
+    "bucket": "BUCKETNAME",
+    "accessKeyId": "ACCESS_KEY_ID",
+    "secretFile": "s3_secret.txt"
+}
