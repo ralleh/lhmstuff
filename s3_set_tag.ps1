@@ -1,0 +1,100 @@
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$ListFile
+)
+
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.Net.Http
+# Windows PowerShell 5.1 can default to TLS 1.0, which most S3 endpoints reject
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Get-HmacSha256([byte[]]$Key, [string]$Text) {
+    $hmac = [System.Security.Cryptography.HMACSHA256]::new($Key)
+    return $hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))
+}
+
+$config = Get-Content -Raw (Join-Path $PSScriptRoot "s3_config.json") | ConvertFrom-Json
+
+# DPAPI: only the Windows user who encrypted the secret can decrypt it, and only on the same machine
+$secureSecret = Get-Content (Join-Path $PSScriptRoot $config.secretFile) | ConvertTo-SecureString
+$secretAccessKey = [Net.NetworkCredential]::new("", $secureSecret).Password
+
+# PutObjectTagging replaces the whole tag set, so all other tags are removed
+$body = "<Tagging><TagSet><Tag><Key>SWIM_State</Key><Value>protocolProcessingSuccessful</Value></Tag></TagSet></Tagging>"
+[byte[]]$bodyBytes = [Text.Encoding]::UTF8.GetBytes($body)
+
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+[byte[]]$payloadHashBytes = $sha256.ComputeHash($bodyBytes)
+$payloadHash = [BitConverter]::ToString($payloadHashBytes).Replace("-", "").ToLower()
+
+$md5 = [System.Security.Cryptography.MD5]::Create()
+[byte[]]$md5Bytes = $md5.ComputeHash($bodyBytes)
+$contentMd5 = [Convert]::ToBase64String($md5Bytes)
+
+$client = [System.Net.Http.HttpClient]::new()
+# .NET Framework otherwise sends "Expect: 100-continue" on PUT, which some S3 gateways handle badly
+$client.DefaultRequestHeaders.ExpectContinue = $false
+
+$keys = @(Get-Content -Encoding UTF8 $ListFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+$errorCount = 0
+
+foreach ($key in $keys) {
+    try {
+        $encodedKey = ($key.Split("/") | ForEach-Object { [Uri]::EscapeDataString($_) }) -join "/"
+        $canonicalUri = "/" + $config.bucket + "/" + $encodedKey
+        $uri = [Uri]($config.endpoint.TrimEnd("/") + $canonicalUri + "?tagging=")
+
+        $amzDate = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'")
+        $dateStamp = $amzDate.Substring(0, 8)
+        $scope = $dateStamp + "/" + $config.region + "/s3/aws4_request"
+
+        $canonicalRequest = @(
+            "PUT",
+            $canonicalUri,
+            "tagging=",
+            "content-md5:" + $contentMd5,
+            "host:" + $uri.Authority,
+            "x-amz-content-sha256:" + $payloadHash,
+            "x-amz-date:" + $amzDate,
+            "",
+            "content-md5;host;x-amz-content-sha256;x-amz-date",
+            $payloadHash
+        ) -join "`n"
+
+        [byte[]]$canonicalHashBytes = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonicalRequest))
+        $canonicalHash = [BitConverter]::ToString($canonicalHashBytes).Replace("-", "").ToLower()
+        $stringToSign = "AWS4-HMAC-SHA256`n" + $amzDate + "`n" + $scope + "`n" + $canonicalHash
+
+        [byte[]]$kDate = Get-HmacSha256 ([Text.Encoding]::UTF8.GetBytes("AWS4" + $secretAccessKey)) $dateStamp
+        [byte[]]$kRegion = Get-HmacSha256 $kDate $config.region
+        [byte[]]$kService = Get-HmacSha256 $kRegion "s3"
+        [byte[]]$kSigning = Get-HmacSha256 $kService "aws4_request"
+        [byte[]]$signatureBytes = Get-HmacSha256 $kSigning $stringToSign
+        $signature = [BitConverter]::ToString($signatureBytes).Replace("-", "").ToLower()
+
+        $authorization = "AWS4-HMAC-SHA256 Credential=" + $config.accessKeyId + "/" + $scope + ", SignedHeaders=content-md5;host;x-amz-content-sha256;x-amz-date, Signature=" + $signature
+
+        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Put, $uri)
+        $request.Content = [System.Net.Http.ByteArrayContent]::new($bodyBytes)
+        $request.Content.Headers.ContentMD5 = $md5Bytes
+        [void]$request.Headers.TryAddWithoutValidation("x-amz-date", $amzDate)
+        [void]$request.Headers.TryAddWithoutValidation("x-amz-content-sha256", $payloadHash)
+        [void]$request.Headers.TryAddWithoutValidation("Authorization", $authorization)
+
+        $response = $client.SendAsync($request).GetAwaiter().GetResult()
+
+        if (-not $response.IsSuccessStatusCode) {
+            $errorCount++
+            $responseBody = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            Write-Output ("ERROR " + $key + ": " + [int]$response.StatusCode + " " + $responseBody)
+        }
+    } catch {
+        $errorCount++
+        Write-Output ("ERROR " + $key + ": " + $_.Exception.GetBaseException().Message)
+    }
+}
+
+Write-Output ("{0}/{1} tagged" -f ($keys.Count - $errorCount), $keys.Count)
+if ($errorCount -gt 0) {
+    exit 1
+}
