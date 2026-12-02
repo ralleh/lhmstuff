@@ -48,18 +48,16 @@ foreach ($key in $keys) {
         $dateStamp = $amzDate.Substring(0, 8)
         $scope = $dateStamp + "/" + $config.region + "/s3/aws4_request"
 
-        $canonicalRequest = @(
-            "PUT",
-            $canonicalUri,
-            "tagging=",
-            "content-md5:" + $contentMd5,
-            "host:" + $uri.Authority,
-            "x-amz-content-sha256:" + $payloadHash,
-            "x-amz-date:" + $amzDate,
-            "",
-            "content-md5;host;x-amz-content-sha256;x-amz-date",
+        $canonicalRequest = "PUT`n" +
+            $canonicalUri + "`n" +
+            "tagging=`n" +
+            "content-md5:" + $contentMd5 + "`n" +
+            "host:" + $uri.Authority + "`n" +
+            "x-amz-content-sha256:" + $payloadHash + "`n" +
+            "x-amz-date:" + $amzDate + "`n" +
+            "`n" +
+            "content-md5;host;x-amz-content-sha256;x-amz-date`n" +
             $payloadHash
-        ) -join "`n"
 
         [byte[]]$canonicalHashBytes = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonicalRequest))
         $canonicalHash = [BitConverter]::ToString($canonicalHashBytes).Replace("-", "").ToLower()
