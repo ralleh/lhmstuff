@@ -3,6 +3,9 @@ param(
     [string]$ListFile
 )
 
+$tagKey = "SWIM_State"
+$tagValue = "protocolProcessingSuccessful"
+
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Net.Http
 # Windows PowerShell 5.1 can default to TLS 1.0, which most S3 endpoints reject
@@ -20,7 +23,7 @@ $secureSecret = Get-Content (Join-Path $PSScriptRoot $config.secretFile) | Conve
 $secretAccessKey = [Net.NetworkCredential]::new("", $secureSecret).Password
 
 # PutObjectTagging replaces the whole tag set, so all other tags are removed
-$body = "<Tagging><TagSet><Tag><Key>SWIM_State</Key><Value>protocolProcessingSuccessful</Value></Tag></TagSet></Tagging>"
+$body = "<Tagging><TagSet><Tag><Key>" + $tagKey + "</Key><Value>" + $tagValue + "</Value></Tag></TagSet></Tagging>"
 [byte[]]$bodyBytes = [Text.Encoding]::UTF8.GetBytes($body)
 
 $sha256 = [System.Security.Cryptography.SHA256]::Create()
@@ -81,18 +84,25 @@ foreach ($key in $keys) {
 
         $response = $client.SendAsync($request).GetAwaiter().GetResult()
 
-        if (-not $response.IsSuccessStatusCode) {
+        if ($response.IsSuccessStatusCode) {
+            Write-Output ("[TAGGING] " + $key + " successful")
+        } else {
             $errorCount++
             $responseBody = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            Write-Output ("ERROR " + $key + ": " + [int]$response.StatusCode + " " + $responseBody)
+            $errorCode = ""
+            if ($responseBody -match "<Code>(.+?)</Code>") {
+                $errorCode = $Matches[1]
+            }
+            Write-Output ("[TAGGING] " + $key + " failed: " + [int]$response.StatusCode + " " + $errorCode)
         }
     } catch {
         $errorCount++
-        Write-Output ("ERROR " + $key + ": " + $_.Exception.GetBaseException().Message)
+        Write-Output ("[TAGGING] " + $key + " failed: " + $_.Exception.GetBaseException().Message)
     }
 }
 
-Write-Output ("{0}/{1} tagged" -f ($keys.Count - $errorCount), $keys.Count)
+$successCount = $keys.Count - $errorCount
+Write-Output ("Tagged " + $successCount + "/" + $keys.Count + " files successfully")
 if ($errorCount -gt 0) {
     exit 1
 }
