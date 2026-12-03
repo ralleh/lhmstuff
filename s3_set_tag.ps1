@@ -1,8 +1,4 @@
-param(
-    [Parameter(Mandatory = $true)]
-    [string]$ListFile
-)
-
+$listFileName = "file_list.txt"
 $tagKey = "SWIM_State"
 $tagValue = "protocolProcessingSuccessful"
 
@@ -16,7 +12,17 @@ function Get-HmacSha256([byte[]]$Key, [string]$Text) {
     return $hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))
 }
 
-$config = Get-Content -Raw (Join-Path $PSScriptRoot "s3_config.json") | ConvertFrom-Json
+function Write-Log([string]$Message) {
+    Write-Output ("[" + (Get-Date -Format "HH:mm:ss") + "] " + $Message)
+}
+
+$listFile = Join-Path $PSScriptRoot $listFileName
+if (-not (Test-Path -LiteralPath $listFile)) {
+    Write-Log ("[FILELIST] " + $listFile + " failed: file not found")
+    exit 1
+}
+
+$config =Get-Content -Raw (Join-Path $PSScriptRoot "s3_config.json") | ConvertFrom-Json
 
 # DPAPI: only the Windows user who encrypted the secret can decrypt it, and only on the same machine
 $secureSecret = Get-Content (Join-Path $PSScriptRoot $config.secretFile) | ConvertTo-SecureString
@@ -82,22 +88,22 @@ try {
     $response = $client.SendAsync($request).GetAwaiter().GetResult()
 
     if ($response.IsSuccessStatusCode) {
-        Write-Output ("[CONNECTION] " + $connectionTarget + " successful")
+        Write-Log ("[CONNECTION] " + $connectionTarget + " successful")
     } else {
         $responseBody = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         $errorCode = ""
         if ($responseBody -match "<Code>(.+?)</Code>") {
             $errorCode = $Matches[1]
         }
-        Write-Output ("[CONNECTION] " + $connectionTarget + " failed: " + [int]$response.StatusCode + " " + $errorCode)
+        Write-Log ("[CONNECTION] " + $connectionTarget + " failed: " + [int]$response.StatusCode + " " + $errorCode)
         exit 1
     }
 } catch {
-    Write-Output ("[CONNECTION] " + $connectionTarget + " failed: " + $_.Exception.GetBaseException().Message)
+    Write-Log ("[CONNECTION] " + $connectionTarget + " failed: " + $_.Exception.GetBaseException().Message)
     exit 1
 }
 
-$keys =@(Get-Content -Encoding UTF8 $ListFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+$keys = @(Get-Content -Encoding UTF8 -LiteralPath $listFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
 $errorCount = 0
 
 foreach ($key in $keys) {
@@ -144,7 +150,7 @@ foreach ($key in $keys) {
         $response = $client.SendAsync($request).GetAwaiter().GetResult()
 
         if ($response.IsSuccessStatusCode) {
-            Write-Output ("[TAGGING] " + $key + " successful")
+            Write-Log ("[TAGGING] " + $key + " successful")
         } else {
             $errorCount++
             $responseBody = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
@@ -152,11 +158,11 @@ foreach ($key in $keys) {
             if ($responseBody -match "<Code>(.+?)</Code>") {
                 $errorCode = $Matches[1]
             }
-            Write-Output ("[TAGGING] " + $key + " failed: " + [int]$response.StatusCode + " " + $errorCode)
+            Write-Log ("[TAGGING] " + $key + " failed: " + [int]$response.StatusCode + " " + $errorCode)
         }
     } catch {
         $errorCount++
-        Write-Output ("[TAGGING] " + $key + " failed: " + $_.Exception.GetBaseException().Message)
+        Write-Log ("[TAGGING] " + $key + " failed: " + $_.Exception.GetBaseException().Message)
     }
 }
 
