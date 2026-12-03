@@ -14,4 +14,4 @@ Create file_list.txt with one file per line. Paths are relative to the root of t
 
 # Run
 
->powershell -ExecutionPolicy Bypass -File .\s3_set_tag.ps1 .\file_list.txt
+>powershell -ExecutionPolicy Bypass -File .\s3_set_tag.ps1
