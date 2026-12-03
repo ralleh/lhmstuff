@@ -16,56 +16,39 @@ function Write-Log([string]$Message) {
     Write-Output ("[" + (Get-Date -Format "HH:mm:ss") + "] " + $Message)
 }
 
-$listFile = Join-Path $PSScriptRoot $listFileName
-if (-not (Test-Path -LiteralPath $listFile)) {
-    Write-Log ("[FILELIST] " + $listFile + " failed: file not found")
-    exit 1
-}
-
-$config =Get-Content -Raw (Join-Path $PSScriptRoot "s3_config.json") | ConvertFrom-Json
-
-# DPAPI: only the Windows user who encrypted the secret can decrypt it, and only on the same machine
-$secureSecret = Get-Content (Join-Path $PSScriptRoot $config.secretFile) | ConvertTo-SecureString
-$secretAccessKey = [Net.NetworkCredential]::new("", $secureSecret).Password
-
-# PutObjectTagging replaces the whole tag set, so all other tags are removed
-$body = "<Tagging><TagSet><Tag><Key>" + $tagKey + "</Key><Value>" + $tagValue + "</Value></Tag></TagSet></Tagging>"
-[byte[]]$bodyBytes = [Text.Encoding]::UTF8.GetBytes($body)
-
-$sha256 = [System.Security.Cryptography.SHA256]::Create()
-[byte[]]$payloadHashBytes = $sha256.ComputeHash($bodyBytes)
-$payloadHash = [BitConverter]::ToString($payloadHashBytes).Replace("-", "").ToLower()
-
-$md5 = [System.Security.Cryptography.MD5]::Create()
-[byte[]]$md5Bytes = $md5.ComputeHash($bodyBytes)
-$contentMd5 = [Convert]::ToBase64String($md5Bytes)
-
-$client = [System.Net.Http.HttpClient]::new()
-# .NET Framework otherwise sends "Expect: 100-continue" on PUT, which some S3 gateways handle badly
-$client.DefaultRequestHeaders.ExpectContinue = $false
-
-$connectionTarget = $config.endpoint + " bucket " + $config.bucket
-try {
-    $canonicalUri = "/" + $config.bucket + "/"
-    $canonicalQuery = "list-type=2&max-keys=1"
-    $uri = [Uri]($config.endpoint.TrimEnd("/") + $canonicalUri + "?" + $canonicalQuery)
+function Send-S3Request([string]$Method, [string]$CanonicalUri, [string]$CanonicalQuery, [string]$Body) {
+    $url = $config.endpoint.TrimEnd("/") + $CanonicalUri
+    if ($CanonicalQuery -ne "") {
+        $url = $url + "?" + $CanonicalQuery
+    }
+    $uri = [Uri]$url
 
     $amzDate = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'")
     $dateStamp = $amzDate.Substring(0, 8)
     $scope = $dateStamp + "/" + $config.region + "/s3/aws4_request"
 
-    [byte[]]$emptyHashBytes = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes(""))
-    $emptyHash = [BitConverter]::ToString($emptyHashBytes).Replace("-", "").ToLower()
+    [byte[]]$bodyBytes = [Text.Encoding]::UTF8.GetBytes($Body)
+    [byte[]]$payloadHashBytes = $sha256.ComputeHash($bodyBytes)
+    $payloadHash = [BitConverter]::ToString($payloadHashBytes).Replace("-", "").ToLower()
 
-    $canonicalRequest = "GET`n" +
-        $canonicalUri + "`n" +
-        $canonicalQuery + "`n" +
-        "host:" + $uri.Authority + "`n" +
-        "x-amz-content-sha256:" + $emptyHash + "`n" +
-        "x-amz-date:" + $amzDate + "`n" +
-        "`n" +
-        "host;x-amz-content-sha256;x-amz-date`n" +
-        $emptyHash
+    $canonicalHeaders = "host:" + $uri.Authority + "`n" +
+        "x-amz-content-sha256:" + $payloadHash + "`n" +
+        "x-amz-date:" + $amzDate + "`n"
+    $signedHeaders = "host;x-amz-content-sha256;x-amz-date"
+
+    if ($Body -ne "") {
+        [byte[]]$md5Bytes = $md5.ComputeHash($bodyBytes)
+        $contentMd5 = [Convert]::ToBase64String($md5Bytes)
+        $canonicalHeaders = "content-md5:" + $contentMd5 + "`n" + $canonicalHeaders
+        $signedHeaders = "content-md5;" + $signedHeaders
+    }
+
+    $canonicalRequest = $Method + "`n" +
+        $CanonicalUri + "`n" +
+        $CanonicalQuery + "`n" +
+        $canonicalHeaders + "`n" +
+        $signedHeaders + "`n" +
+        $payloadHash
 
     [byte[]]$canonicalHashBytes = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonicalRequest))
     $canonicalHash = [BitConverter]::ToString($canonicalHashBytes).Replace("-", "").ToLower()
@@ -78,14 +61,45 @@ try {
     [byte[]]$signatureBytes = Get-HmacSha256 $kSigning $stringToSign
     $signature = [BitConverter]::ToString($signatureBytes).Replace("-", "").ToLower()
 
-    $authorization = "AWS4-HMAC-SHA256 Credential=" + $config.accessKeyId + "/" + $scope + ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=" + $signature
+    $authorization = "AWS4-HMAC-SHA256 Credential=" + $config.accessKeyId + "/" + $scope + ", SignedHeaders=" + $signedHeaders + ", Signature=" + $signature
 
-    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $uri)
+    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), $uri)
+    if ($Body -ne "") {
+        $request.Content = [System.Net.Http.ByteArrayContent]::new($bodyBytes)
+        $request.Content.Headers.ContentMD5 = $md5Bytes
+    }
     [void]$request.Headers.TryAddWithoutValidation("x-amz-date", $amzDate)
-    [void]$request.Headers.TryAddWithoutValidation("x-amz-content-sha256", $emptyHash)
+    [void]$request.Headers.TryAddWithoutValidation("x-amz-content-sha256", $payloadHash)
     [void]$request.Headers.TryAddWithoutValidation("Authorization", $authorization)
 
-    $response = $client.SendAsync($request).GetAwaiter().GetResult()
+    return $client.SendAsync($request).GetAwaiter().GetResult()
+}
+
+$listFile = Join-Path $PSScriptRoot $listFileName
+if (-not (Test-Path -LiteralPath $listFile)) {
+    Write-Log ("[FILELIST] " + $listFile + " failed: file not found")
+    exit 1
+}
+
+$config = Get-Content -Raw (Join-Path $PSScriptRoot "s3_config.json") | ConvertFrom-Json
+
+# DPAPI: only the Windows user who encrypted the secret can decrypt it, and only on the same machine
+$secureSecret = Get-Content (Join-Path $PSScriptRoot $config.secretFile) | ConvertTo-SecureString
+$secretAccessKey = [Net.NetworkCredential]::new("", $secureSecret).Password
+
+# PutObjectTagging replaces the whole tag set, so all other tags are removed
+$tagBody = "<Tagging><TagSet><Tag><Key>" + $tagKey + "</Key><Value>" + $tagValue + "</Value></Tag></TagSet></Tagging>"
+
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+$md5 = [System.Security.Cryptography.MD5]::Create()
+
+$client = [System.Net.Http.HttpClient]::new()
+# .NET Framework otherwise sends "Expect: 100-continue" on PUT, which some S3 gateways handle badly
+$client.DefaultRequestHeaders.ExpectContinue = $false
+
+$connectionTarget = $config.endpoint + " bucket " + $config.bucket
+try {
+    $response = Send-S3Request "GET" ("/" + $config.bucket + "/") "list-type=2&max-keys=1" ""
 
     if ($response.IsSuccessStatusCode) {
         Write-Log ("[CONNECTION] " + $connectionTarget + " successful")
@@ -105,49 +119,12 @@ try {
 
 $keys = @(Get-Content -Encoding UTF8 -LiteralPath $listFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
 $errorCount = 0
+$deleteErrorCount = 0
 
 foreach ($key in $keys) {
     try {
         $encodedKey = ($key.Split("/") | ForEach-Object { [Uri]::EscapeDataString($_) }) -join "/"
-        $canonicalUri = "/" + $config.bucket + "/" + $encodedKey
-        $uri = [Uri]($config.endpoint.TrimEnd("/") + $canonicalUri + "?tagging=")
-
-        $amzDate = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'")
-        $dateStamp = $amzDate.Substring(0, 8)
-        $scope = $dateStamp + "/" + $config.region + "/s3/aws4_request"
-
-        $canonicalRequest = "PUT`n" +
-            $canonicalUri + "`n" +
-            "tagging=`n" +
-            "content-md5:" + $contentMd5 + "`n" +
-            "host:" + $uri.Authority + "`n" +
-            "x-amz-content-sha256:" + $payloadHash + "`n" +
-            "x-amz-date:" + $amzDate + "`n" +
-            "`n" +
-            "content-md5;host;x-amz-content-sha256;x-amz-date`n" +
-            $payloadHash
-
-        [byte[]]$canonicalHashBytes = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonicalRequest))
-        $canonicalHash = [BitConverter]::ToString($canonicalHashBytes).Replace("-", "").ToLower()
-        $stringToSign = "AWS4-HMAC-SHA256`n" + $amzDate + "`n" + $scope + "`n" + $canonicalHash
-
-        [byte[]]$kDate = Get-HmacSha256 ([Text.Encoding]::UTF8.GetBytes("AWS4" + $secretAccessKey)) $dateStamp
-        [byte[]]$kRegion = Get-HmacSha256 $kDate $config.region
-        [byte[]]$kService = Get-HmacSha256 $kRegion "s3"
-        [byte[]]$kSigning = Get-HmacSha256 $kService "aws4_request"
-        [byte[]]$signatureBytes = Get-HmacSha256 $kSigning $stringToSign
-        $signature = [BitConverter]::ToString($signatureBytes).Replace("-", "").ToLower()
-
-        $authorization = "AWS4-HMAC-SHA256 Credential=" + $config.accessKeyId + "/" + $scope + ", SignedHeaders=content-md5;host;x-amz-content-sha256;x-amz-date, Signature=" + $signature
-
-        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Put, $uri)
-        $request.Content = [System.Net.Http.ByteArrayContent]::new($bodyBytes)
-        $request.Content.Headers.ContentMD5 = $md5Bytes
-        [void]$request.Headers.TryAddWithoutValidation("x-amz-date", $amzDate)
-        [void]$request.Headers.TryAddWithoutValidation("x-amz-content-sha256", $payloadHash)
-        [void]$request.Headers.TryAddWithoutValidation("Authorization", $authorization)
-
-        $response = $client.SendAsync($request).GetAwaiter().GetResult()
+        $response = Send-S3Request "PUT" ("/" + $config.bucket + "/" + $encodedKey) "tagging=" $tagBody
 
         if ($response.IsSuccessStatusCode) {
             Write-Log ("[TAGGING] " + $key + " successful")
@@ -159,15 +136,53 @@ foreach ($key in $keys) {
                 $errorCode = $Matches[1]
             }
             Write-Log ("[TAGGING] " + $key + " failed: " + [int]$response.StatusCode + " " + $errorCode)
+            continue
         }
     } catch {
         $errorCount++
         Write-Log ("[TAGGING] " + $key + " failed: " + $_.Exception.GetBaseException().Message)
+        continue
+    }
+
+    $jsonKey = [System.IO.Path]::ChangeExtension($key, ".json")
+    # a .json entry in the list would otherwise delete the file that was just tagged
+    if ($jsonKey -eq $key) {
+        continue
+    }
+
+    try {
+        $encodedJsonKey = ($jsonKey.Split("/") | ForEach-Object { [Uri]::EscapeDataString($_) }) -join "/"
+        $jsonUri = "/" + $config.bucket + "/" + $encodedJsonKey
+
+        # DELETE also returns success for missing objects, so HEAD decides whether there is anything to delete and log
+        $response = Send-S3Request "HEAD" $jsonUri "" ""
+
+        if ($response.IsSuccessStatusCode) {
+            $response = Send-S3Request "DELETE" $jsonUri "" ""
+
+            if ($response.IsSuccessStatusCode) {
+                Write-Log ("[DELETE] " + $jsonKey + " successful")
+            } else {
+                $deleteErrorCount++
+                $responseBody = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                $errorCode = ""
+                if ($responseBody -match "<Code>(.+?)</Code>") {
+                    $errorCode = $Matches[1]
+                }
+                Write-Log ("[DELETE] " + $jsonKey + " failed: " + [int]$response.StatusCode + " " + $errorCode)
+            }
+        } elseif ([int]$response.StatusCode -ne 404) {
+            $deleteErrorCount++
+            Write-Log ("[DELETE] " + $jsonKey + " failed: " + [int]$response.StatusCode)
+        }
+    } catch {
+        $deleteErrorCount++
+        Write-Log ("[DELETE] " + $jsonKey + " failed: " + $_.Exception.GetBaseException().Message)
     }
 }
 
 $successCount = $keys.Count - $errorCount
 Write-Output ("Tagged " + $successCount + "/" + $keys.Count + " files successfully")
-if ($errorCount -gt 0) {
+if ($errorCount -gt 0 -or $deleteErrorCount -gt 0) {
     exit 1
 }
